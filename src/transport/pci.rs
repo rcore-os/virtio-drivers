@@ -429,14 +429,18 @@ fn get_bar_region<H: Hal, T, C: ConfigurationAccess>(
     if bar_address == 0 {
         return Err(VirtioPciError::BarNotAllocated(struct_info.bar));
     }
-    if u64::from(struct_info.offset + struct_info.length) > bar_size
-        || size_of::<T>() > struct_info.length as usize
-    {
+    let region_end = u64::from(struct_info.offset) + u64::from(struct_info.length);
+    let length =
+        usize::try_from(struct_info.length).map_err(|_| VirtioPciError::BarOffsetOutOfRange)?;
+    if region_end > bar_size || size_of::<T>() > length {
         return Err(VirtioPciError::BarOffsetOutOfRange);
     }
-    let paddr = bar_address as PhysAddr + struct_info.offset as PhysAddr;
+    let paddr_end = bar_address
+        .checked_add(region_end)
+        .ok_or(VirtioPciError::BarOffsetOutOfRange)?;
+    let paddr = paddr_end - u64::from(struct_info.length);
     // SAFETY: The paddr and size describe a valid MMIO region, at least according to the PCI bus.
-    let vaddr = unsafe { H::mmio_phys_to_virt(paddr, struct_info.length as usize) };
+    let vaddr = unsafe { H::mmio_phys_to_virt(paddr, length) };
     if !(vaddr.as_ptr() as usize).is_multiple_of(align_of::<T>()) {
         return Err(VirtioPciError::Misaligned {
             address: vaddr.as_ptr() as usize,
@@ -513,6 +517,8 @@ impl From<PciError> for VirtioPciError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hal::fake::FakeHal;
+    use bus::tests::FakeCam;
 
     #[test]
     fn transitional_device_ids() {
@@ -576,5 +582,39 @@ mod tests {
             }),
             None
         );
+    }
+
+    #[test]
+    fn get_bar_region_rejects_overflows() {
+        let df = DeviceFunction {
+            bus: 0,
+            device: 1,
+            function: 0,
+        };
+        let cap = |offset, length| VirtioCapabilityInfo {
+            bar: 0,
+            offset,
+            length,
+        };
+        let mut root = PciRoot::new(FakeCam::with_bar64(df, 0x1000_0000, 0x1000));
+        assert_eq!(
+            get_bar_region::<FakeHal, u32, _>(&mut root, df, &cap(0x8000_0000, 0x8000_0000)),
+            Err(VirtioPciError::BarOffsetOutOfRange)
+        );
+        assert_eq!(
+            get_bar_region::<FakeHal, u32, _>(&mut root, df, &cap(0xffff_fff0, 0x20)),
+            Err(VirtioPciError::BarOffsetOutOfRange)
+        );
+        let ptr = get_bar_region::<FakeHal, u32, _>(&mut root, df, &cap(0x0f00, 0x0100)).unwrap();
+        assert_eq!(ptr.as_ptr() as usize, 0x1000_0f00);
+
+        let mut high_root = PciRoot::new(FakeCam::with_bar64(df, 0xffff_ffff_ffff_f000, 0x1000));
+        assert_eq!(
+            get_bar_region::<FakeHal, u32, _>(&mut high_root, df, &cap(0x0800, 0x0800)),
+            Err(VirtioPciError::BarOffsetOutOfRange)
+        );
+        let high_ptr =
+            get_bar_region::<FakeHal, u32, _>(&mut high_root, df, &cap(0x0f00, 0x00fc)).unwrap();
+        assert_eq!(high_ptr.as_ptr() as u64, 0xffff_ffff_ffff_ff00);
     }
 }
