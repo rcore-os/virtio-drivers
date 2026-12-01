@@ -188,13 +188,18 @@ impl<H: Hal, T: Transport> VirtIOConsole<H, T> {
                     &mut [self.queue_buf_rx.as_mut_slice()],
                 )?
             };
-            flag = true;
-            assert_ne!(len, 0);
-            self.cursor = 0;
-            self.pending_len = len as usize;
-            // Clear `receive_token` so that when the buffer is used up the next call to
-            // `poll_retrieve` will add a new pending request.
+            // Clear `receive_token` so that `poll_retrieve` can add a new pending request
+            // once the buffer is used up or this completion is rejected.
             self.receive_token.take();
+            self.cursor = 0;
+            self.pending_len = 0;
+            let len = len as usize;
+            if len == 0 || len > self.queue_buf_rx.len() {
+                self.poll_retrieve()?;
+                return Err(Error::IoError);
+            }
+            flag = true;
+            self.pending_len = len;
         }
         Ok(flag)
     }
@@ -457,5 +462,73 @@ mod tests {
         assert_eq!(console.send(b'Q'), Ok(()));
 
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn receive_rejects_zero_and_oversized_used_len() {
+        use core::sync::atomic::{AtomicU16, Ordering};
+
+        let config_space = Config {
+            cols: ReadOnly::new(0),
+            rows: ReadOnly::new(0),
+            max_nr_ports: ReadOnly::new(0),
+            emerg_wr: WriteOnly::default(),
+        };
+        let state = Arc::new(Mutex::new(State::new(
+            vec![QueueStatus::default(), QueueStatus::default()],
+            config_space,
+        )));
+        let transport = FakeTransport {
+            device_type: DeviceType::Console,
+            max_queue_size: 2,
+            device_features: 0,
+            state: state.clone(),
+        };
+        let mut console = VirtIOConsole::<FakeHal, FakeTransport<Config>>::new(transport).unwrap();
+
+        // Zero-length completion returns IoError without panicking and replenishes RX.
+        state
+            .lock()
+            .unwrap()
+            .write_to_queue::<QUEUE_SIZE>(QUEUE_RECEIVEQ_PORT_0, &[]);
+        assert_eq!(console.recv(true), Err(Error::IoError));
+        assert_eq!(console.recv(true), Ok(None));
+
+        // Zero-length completion also terminates wait_for_receive with IoError instead of spinning.
+        state
+            .lock()
+            .unwrap()
+            .write_to_queue::<QUEUE_SIZE>(QUEUE_RECEIVEQ_PORT_0, &[]);
+        assert_eq!(console.wait_for_receive(), Err(Error::IoError));
+
+        // Subsequent valid RX data is received cleanly without manual replenishment.
+        state
+            .lock()
+            .unwrap()
+            .write_to_queue::<QUEUE_SIZE>(QUEUE_RECEIVEQ_PORT_0, &[42]);
+        assert_eq!(console.recv(true), Ok(Some(42)));
+        assert_eq!(console.recv(true), Ok(None));
+
+        // Oversized completion (> PAGE_SIZE) returns IoError without leaving pending_len OOB.
+        {
+            let mut state = state.lock().unwrap();
+            state.write_to_queue::<QUEUE_SIZE>(QUEUE_RECEIVEQ_PORT_0, &[0]);
+            let used_addr =
+                state.queues[usize::from(QUEUE_RECEIVEQ_PORT_0)].device_area as usize as *mut u8;
+            // SAFETY: `device_area` points to a page-aligned `UsedRing<QUEUE_SIZE>` allocated by
+            // `FakeHal::dma_alloc`, and no other thread accesses it. In `UsedRing`, `idx` is an
+            // `AtomicU16` at byte offset 2, and `ring[slot].len` is a `u32` at `4 + slot * 8 + 4`.
+            unsafe {
+                let used_idx = (*used_addr.add(2).cast::<AtomicU16>()).load(Ordering::Acquire);
+                let slot = usize::from(used_idx.wrapping_sub(1)) & (QUEUE_SIZE - 1);
+                used_addr
+                    .add(4 + slot * 8 + 4)
+                    .cast::<u32>()
+                    .write((PAGE_SIZE + 1) as u32);
+            }
+        }
+        assert_eq!(console.recv(true), Err(Error::IoError));
+        assert!(console.pending_len <= PAGE_SIZE);
+        assert_eq!(console.recv(true), Ok(None));
     }
 }
