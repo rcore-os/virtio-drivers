@@ -716,7 +716,7 @@ impl From<u8> for HeaderType {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -899,12 +899,43 @@ mod tests {
     }
 
     #[derive(Clone, Debug, Eq, PartialEq)]
-    struct FakeCam {
-        device_function: DeviceFunction,
-        bar_values: [u32; 6],
+    pub(crate) struct FakeCam {
+        pub(crate) device_function: DeviceFunction,
+        pub(crate) bar_values: [u32; 6],
         // Bits which can't be changed.
-        bar_masks: [u32; 6],
-        status_command: u32,
+        pub(crate) bar_masks: [u32; 6],
+        pub(crate) status_command: u32,
+    }
+
+    impl FakeCam {
+        pub(crate) fn with_bar64(
+            device_function: DeviceFunction,
+            bar_address: u64,
+            bar_size: u64,
+        ) -> Self {
+            assert!(bar_size.is_power_of_two() && bar_size >= 16);
+            assert!(bar_address.is_multiple_of(bar_size));
+            Self {
+                device_function,
+                bar_values: [
+                    (bar_address as u32) | 0b0100,
+                    (bar_address >> 32) as u32,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+                bar_masks: [
+                    (bar_size - 1) as u32,
+                    ((bar_size - 1) >> 32) as u32,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+                status_command: 0,
+            }
+        }
     }
 
     impl ConfigurationAccess for FakeCam {
