@@ -401,13 +401,17 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
     }
 
     /// Returns the descriptor index (a.k.a. token) of the next used element without popping it, or
-    /// `None` if the used ring is empty.
+    /// `None` if the used ring is empty or its head index is out of range.
     pub fn peek_used(&self) -> Option<u16> {
         if self.can_pop() {
             let last_used_slot = self.last_used_idx & (SIZE as u16 - 1);
             // SAFETY: `self.used` points to a valid, aligned, initialised, dereferenceable,
             // readable instance of `UsedRing`.
-            Some(unsafe { (*self.used.as_ptr()).ring[last_used_slot as usize].id as u16 })
+            let raw_id = unsafe { (*self.used.as_ptr()).ring[last_used_slot as usize].id };
+            if raw_id >= SIZE as u32 {
+                return None;
+            }
+            Some(raw_id as u16)
         } else {
             None
         }
@@ -547,14 +551,19 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
 
         // Get the index of the start of the descriptor chain for the next element in the used ring.
         let last_used_slot = self.last_used_idx & (SIZE as u16 - 1);
-        let index;
+        let raw_id;
         let len;
         // SAFETY: `self.used` points to a valid, aligned, initialised, dereferenceable, readable
         // instance of `UsedRing`.
         unsafe {
-            index = (*self.used.as_ptr()).ring[last_used_slot as usize].id as u16;
+            raw_id = (*self.used.as_ptr()).ring[last_used_slot as usize].id;
             len = (*self.used.as_ptr()).ring[last_used_slot as usize].len;
         }
+
+        if raw_id >= SIZE as u32 {
+            return Err(Error::IoError);
+        }
+        let index = raw_id as u16;
 
         if index != token {
             // The device used a different descriptor chain to the one we were expecting.
@@ -1382,5 +1391,44 @@ mod tests {
 
         // Check that the transport should be notified again now.
         assert_eq!(queue.should_notify(), true);
+    }
+
+    #[test]
+    fn used_elem_rejects_out_of_range_id() {
+        let state = Arc::new(Mutex::new(State::new(vec![QueueStatus::default()], ())));
+        let mut transport = FakeTransport {
+            device_type: DeviceType::Block,
+            max_queue_size: 4,
+            device_features: 0,
+            state,
+        };
+        let mut queue =
+            VirtQueue::<FakeHal, 4>::new(&mut transport, 0, false, false, false).unwrap();
+        let mut out = [0u8; 8];
+        // SAFETY: `out` remains valid and unaliased until `pop_used` completes below.
+        let tok = unsafe { queue.add(&[], &mut [&mut out]) }.unwrap();
+
+        // SAFETY: Single-threaded test access to the simulated device's `UsedRing`.
+        unsafe {
+            let used = queue.used.as_ptr();
+            (*used).ring[0].id = 0x0001_0000;
+            (*used).ring[0].len = 4;
+            (*used).idx.store(1, Ordering::Release);
+            assert_eq!(queue.peek_used(), None);
+            assert_eq!(
+                queue.pop_used(tok, &[], &mut [&mut out]),
+                Err(Error::IoError)
+            );
+
+            (*used).ring[0].id = 4;
+            assert_eq!(queue.peek_used(), None);
+            assert_eq!(
+                queue.pop_used(tok, &[], &mut [&mut out]),
+                Err(Error::IoError)
+            );
+
+            (*used).ring[0].id = u32::from(tok);
+            assert_eq!(queue.pop_used(tok, &[], &mut [&mut out]), Ok(4));
+        }
     }
 }
