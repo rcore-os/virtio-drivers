@@ -127,10 +127,10 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
         // Link descriptors together.
         for i in 0..(size - 1) {
             desc_shadow[i as usize].next = i + 1;
-            // SAFETY: `desc` is properly aligned, dereferenceable, initialised,
-            // and the device won't access the descriptors for the duration of this unsafe block.
+            // SAFETY: `desc` points to a valid, 16-byte-aligned `[Descriptor; SIZE]` DMA
+            // allocation, and `(i as usize) < SIZE`.
             unsafe {
-                (*desc.as_ptr())[i as usize].next = i + 1;
+                write_desc_slot(desc, i, &desc_shadow[i as usize]);
             }
         }
 
@@ -396,11 +396,10 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
     /// Copies the descriptor at the given index from `desc_shadow` to `desc`, so it can be seen by
     /// the device.
     fn write_desc(&mut self, index: u16) {
-        let index = usize::from(index);
-        // SAFETY: `self.desc` is properly aligned, dereferenceable and initialised, and nothing
-        // else reads or writes the descriptor during this block.
+        // SAFETY: `self.desc` points to a valid, 16-byte-aligned `[Descriptor; SIZE]` allocation,
+        // and `usize::from(index) < SIZE`.
         unsafe {
-            (*self.desc.as_ptr())[index] = self.desc_shadow[index].clone();
+            write_desc_slot(self.desc, index, &self.desc_shadow[usize::from(index)]);
         }
     }
 
@@ -836,6 +835,62 @@ impl Descriptor {
     }
 }
 
+/// Copies a single descriptor into the shared DMA descriptor table using atomic field stores
+/// without creating a `&mut` reference to shared DMA memory.
+///
+/// # Safety
+///
+/// `desc` must point to a valid, 16-byte-aligned `[Descriptor]` DMA allocation with
+/// `usize::from(index) < desc.len()`.
+unsafe fn write_desc_slot(desc: NonNull<[Descriptor]>, index: u16, val: &Descriptor) {
+    // SAFETY: Caller guarantees `desc` is valid, 16-byte-aligned, and `index < desc.len()`.
+    unsafe {
+        let slot = desc.as_ptr().cast::<Descriptor>().add(usize::from(index));
+        // `addr` is stored as two `AtomicU32` halves to support targets without 64-bit atomics;
+        // the device only reads it after the `avail.idx` release, so per-half atomicity suffices.
+        let addr_halves: [u32; 2] = zerocopy::transmute!(val.addr);
+        let addr_ptr = (&raw mut (*slot).addr).cast::<u32>();
+        AtomicU32::from_ptr(addr_ptr).store(addr_halves[0], Ordering::Relaxed);
+        AtomicU32::from_ptr(addr_ptr.add(1)).store(addr_halves[1], Ordering::Relaxed);
+        AtomicU32::from_ptr(&raw mut (*slot).len).store(val.len, Ordering::Relaxed);
+        AtomicU16::from_ptr((&raw mut (*slot).flags).cast::<u16>())
+            .store(val.flags.bits(), Ordering::Relaxed);
+        AtomicU16::from_ptr(&raw mut (*slot).next).store(val.next, Ordering::Relaxed);
+    }
+}
+
+/// Reads a single descriptor from the shared DMA descriptor table using atomic field loads
+/// without creating a `&[Descriptor]` reference to shared DMA memory.
+///
+/// # Safety
+///
+/// `desc` must point to a valid, 16-byte-aligned `[Descriptor]` DMA allocation with
+/// `usize::from(index) < desc.len()`.
+#[cfg(test)]
+unsafe fn read_desc_slot(desc: NonNull<[Descriptor]>, index: u16) -> Descriptor {
+    // SAFETY: Caller guarantees `desc` is valid, 16-byte-aligned, and `index < desc.len()`.
+    unsafe {
+        let slot = desc.as_ptr().cast::<Descriptor>().add(usize::from(index));
+        // `addr` is loaded as two `AtomicU32` halves, matching `write_desc_slot`.
+        let addr_ptr = (&raw mut (*slot).addr).cast::<u32>();
+        let addr: u64 = zerocopy::transmute!([
+            AtomicU32::from_ptr(addr_ptr).load(Ordering::Relaxed),
+            AtomicU32::from_ptr(addr_ptr.add(1)).load(Ordering::Relaxed),
+        ]);
+        let len = AtomicU32::from_ptr(&raw mut (*slot).len).load(Ordering::Relaxed);
+        let flags = DescFlags::from_bits_retain(
+            AtomicU16::from_ptr((&raw mut (*slot).flags).cast::<u16>()).load(Ordering::Relaxed),
+        );
+        let next = AtomicU16::from_ptr(&raw mut (*slot).next).load(Ordering::Relaxed);
+        Descriptor {
+            addr,
+            len,
+            flags,
+            next,
+        }
+    }
+}
+
 /// Descriptor flags
 #[derive(
     Copy, Clone, Debug, Default, Eq, FromBytes, Immutable, IntoBytes, KnownLayout, PartialEq,
@@ -955,6 +1010,16 @@ pub(crate) fn fake_read_write_queue<const QUEUE_SIZE: usize>(
 ) -> bool {
     use core::{ops::Deref, slice};
 
+    let descriptors = NonNull::slice_from_raw_parts(
+        NonNull::new(descriptors.cast::<Descriptor>().cast_mut()).unwrap(),
+        QUEUE_SIZE,
+    );
+    let read_descriptor = |index: u16| {
+        assert!(usize::from(index) < QUEUE_SIZE);
+        // SAFETY: `descriptors` points to a valid, 16-byte-aligned `[Descriptor; QUEUE_SIZE]`
+        // allocation, and `usize::from(index) < QUEUE_SIZE`.
+        unsafe { read_desc_slot(descriptors, index) }
+    };
     let available_ring = queue_driver_area as *const AvailRing<QUEUE_SIZE>;
     let used_ring = queue_device_area as *mut UsedRing<QUEUE_SIZE>;
 
@@ -971,7 +1036,7 @@ pub(crate) fn fake_read_write_queue<const QUEUE_SIZE: usize>(
         let next_slot = (*used_ring).idx.load(Ordering::Acquire) & (QUEUE_SIZE as u16 - 1);
         let head_descriptor_index =
             (*available_ring).ring[next_slot as usize].load(Ordering::Relaxed);
-        let mut descriptor = &(*descriptors)[head_descriptor_index as usize];
+        let mut descriptor = read_descriptor(head_descriptor_index);
 
         let output;
         if descriptor.flags.contains(DescFlags::INDIRECT) {
@@ -1033,7 +1098,7 @@ pub(crate) fn fake_read_write_queue<const QUEUE_SIZE: usize>(
                 ));
 
                 if let Some(next) = descriptor.next() {
-                    descriptor = &(*descriptors)[next as usize];
+                    descriptor = read_descriptor(next);
                 } else {
                     break;
                 }
@@ -1057,7 +1122,7 @@ pub(crate) fn fake_read_write_queue<const QUEUE_SIZE: usize>(
                     remaining_output = &remaining_output[length_to_write..];
 
                     if let Some(next) = descriptor.next() {
-                        descriptor = &(*descriptors)[next as usize];
+                        descriptor = read_descriptor(next);
                     } else {
                         break;
                     }
@@ -1219,44 +1284,18 @@ mod tests {
         unsafe {
             let first_descriptor_index = (*queue.avail.as_ptr()).ring[0].load(Ordering::Relaxed);
             assert_eq!(first_descriptor_index, token);
-            assert_eq!(
-                (*queue.desc.as_ptr())[first_descriptor_index as usize].len,
-                2
-            );
-            assert_eq!(
-                (*queue.desc.as_ptr())[first_descriptor_index as usize].flags,
-                DescFlags::NEXT
-            );
-            let second_descriptor_index =
-                (*queue.desc.as_ptr())[first_descriptor_index as usize].next;
-            assert_eq!(
-                (*queue.desc.as_ptr())[second_descriptor_index as usize].len,
-                1
-            );
-            assert_eq!(
-                (*queue.desc.as_ptr())[second_descriptor_index as usize].flags,
-                DescFlags::NEXT
-            );
-            let third_descriptor_index =
-                (*queue.desc.as_ptr())[second_descriptor_index as usize].next;
-            assert_eq!(
-                (*queue.desc.as_ptr())[third_descriptor_index as usize].len,
-                2
-            );
-            assert_eq!(
-                (*queue.desc.as_ptr())[third_descriptor_index as usize].flags,
-                DescFlags::NEXT | DescFlags::WRITE
-            );
-            let fourth_descriptor_index =
-                (*queue.desc.as_ptr())[third_descriptor_index as usize].next;
-            assert_eq!(
-                (*queue.desc.as_ptr())[fourth_descriptor_index as usize].len,
-                1
-            );
-            assert_eq!(
-                (*queue.desc.as_ptr())[fourth_descriptor_index as usize].flags,
-                DescFlags::WRITE
-            );
+            let first_descriptor = read_desc_slot(queue.desc, first_descriptor_index);
+            assert_eq!(first_descriptor.len, 2);
+            assert_eq!(first_descriptor.flags, DescFlags::NEXT);
+            let second_descriptor = read_desc_slot(queue.desc, first_descriptor.next);
+            assert_eq!(second_descriptor.len, 1);
+            assert_eq!(second_descriptor.flags, DescFlags::NEXT);
+            let third_descriptor = read_desc_slot(queue.desc, second_descriptor.next);
+            assert_eq!(third_descriptor.len, 2);
+            assert_eq!(third_descriptor.flags, DescFlags::NEXT | DescFlags::WRITE);
+            let fourth_descriptor = read_desc_slot(queue.desc, third_descriptor.next);
+            assert_eq!(fourth_descriptor.len, 1);
+            assert_eq!(fourth_descriptor.flags, DescFlags::WRITE);
         }
     }
 
@@ -1287,20 +1326,15 @@ mod tests {
         unsafe {
             let indirect_descriptor_index = (*queue.avail.as_ptr()).ring[0].load(Ordering::Relaxed);
             assert_eq!(indirect_descriptor_index, token);
+            let indirect_descriptor = read_desc_slot(queue.desc, indirect_descriptor_index);
             assert_eq!(
-                (*queue.desc.as_ptr())[indirect_descriptor_index as usize].len as usize,
+                indirect_descriptor.len as usize,
                 4 * size_of::<Descriptor>()
             );
-            assert_eq!(
-                (*queue.desc.as_ptr())[indirect_descriptor_index as usize].flags,
-                DescFlags::INDIRECT
-            );
+            assert_eq!(indirect_descriptor.flags, DescFlags::INDIRECT);
 
-            let indirect_descriptors = slice_from_raw_parts(
-                (*queue.desc.as_ptr())[indirect_descriptor_index as usize].addr
-                    as *const Descriptor,
-                4,
-            );
+            let indirect_descriptors =
+                slice_from_raw_parts(indirect_descriptor.addr as *const Descriptor, 4);
             assert_eq!((*indirect_descriptors)[0].len, 2);
             assert_eq!((*indirect_descriptors)[0].flags, DescFlags::NEXT);
             assert_eq!((*indirect_descriptors)[0].next, 1);
