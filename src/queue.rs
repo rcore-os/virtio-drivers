@@ -185,6 +185,14 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
             return Err(Error::QueueFull);
         }
 
+        let mut total_bytes: u32 = 0;
+        for buf in inputs.iter() {
+            total_bytes = validate_chain_buf_len(total_bytes, buf.len())?;
+        }
+        for buf in outputs.iter() {
+            total_bytes = validate_chain_buf_len(total_bytes, buf.len())?;
+        }
+
         #[cfg(feature = "alloc")]
         let head = if self.indirect && descriptors_needed > 1 {
             self.add_indirect(inputs, outputs)
@@ -839,6 +847,22 @@ struct UsedElem {
     len: u32,
 }
 
+/// Validates one buffer's length and returns the updated total byte count of the descriptor chain.
+///
+/// The buffer must not be empty, and the chain must be less than 2^32 bytes in total
+/// ([Virtio v1.4 2.7.5.2]).
+///
+/// [Virtio v1.4 2.7.5.2]: https://docs.oasis-open.org/virtio/virtio/v1.4/cs01/virtio-v1.4-cs01.html#x1-450002
+fn validate_chain_buf_len(total_bytes: u32, len: usize) -> Result<u32> {
+    if len == 0 {
+        return Err(Error::InvalidParam);
+    }
+    u32::try_from(len)
+        .ok()
+        .and_then(|len| total_bytes.checked_add(len))
+        .ok_or(Error::InvalidParam)
+}
+
 struct InputOutputIter<'a, 'b> {
     inputs: &'a [&'b [u8]],
     outputs: &'a mut [&'b mut [u8]],
@@ -1090,6 +1114,44 @@ mod tests {
         assert_eq!(
             unsafe { queue.add(&[&[], &[], &[]], &mut [&mut [], &mut []]) }.unwrap_err(),
             Error::QueueFull
+        );
+    }
+
+    #[test]
+    fn add_validates_buffer_and_chain_lengths() {
+        for indirect in [false, true] {
+            let mut header = VirtIOHeader::make_fake_header(MODERN_VERSION, 1, 0, 0, 4);
+            let mut transport = MmioTransport::new_from_unique(
+                UniqueMmioPointer::from(&mut header),
+                UniqueMmioPointer::from([].as_mut_slice()),
+            )
+            .unwrap();
+            let mut queue =
+                VirtQueue::<FakeHal, 4>::new(&mut transport, 0, indirect, false, false).unwrap();
+            let mut out = [0u8; 2];
+
+            // SAFETY: Buffers are valid for the rejected `add` calls; no buffers are shared.
+            unsafe {
+                assert_eq!(
+                    queue.add(&[&[1, 2], &[]], &mut []),
+                    Err(Error::InvalidParam)
+                );
+                assert_eq!(
+                    queue.add(&[], &mut [&mut out, &mut []]),
+                    Err(Error::InvalidParam)
+                );
+                assert_eq!((*queue.avail.as_ptr()).idx.load(Ordering::Acquire), 0);
+            }
+            assert_eq!(queue.available_desc(), 4);
+        }
+
+        const U32_MAX: usize = u32::MAX as usize;
+        assert_eq!(validate_chain_buf_len(0, U32_MAX), Ok(u32::MAX));
+        assert_eq!(validate_chain_buf_len(1, U32_MAX), Err(Error::InvalidParam));
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(
+            validate_chain_buf_len(0, U32_MAX + 1),
+            Err(Error::InvalidParam)
         );
     }
 
