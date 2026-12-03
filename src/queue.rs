@@ -23,7 +23,7 @@ use core::mem::{size_of, take};
 #[cfg(test)]
 use core::ptr;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicU16, Ordering, fence};
+use core::sync::atomic::{AtomicU16, AtomicU32, Ordering, fence};
 use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout};
 
 /// The mechanism for bulk data transport on virtio devices.
@@ -216,7 +216,7 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
         let avail_slot = self.avail_idx & (SIZE as u16 - 1);
         // SAFETY: `self.avail` is properly aligned, dereferenceable and initialised.
         unsafe {
-            (*self.avail.as_ptr()).ring[avail_slot as usize] = head;
+            (*self.avail.as_ptr()).ring[avail_slot as usize].store(head, Ordering::Relaxed);
         }
 
         // Write barrier so that device sees changes to descriptor table and available ring before
@@ -418,7 +418,11 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
             let last_used_slot = self.last_used_idx & (SIZE as u16 - 1);
             // SAFETY: `self.used` points to a valid, aligned, initialised, dereferenceable,
             // readable instance of `UsedRing`.
-            let raw_id = unsafe { (*self.used.as_ptr()).ring[last_used_slot as usize].id };
+            let raw_id = unsafe {
+                (*self.used.as_ptr()).ring[last_used_slot as usize]
+                    .id
+                    .load(Ordering::Relaxed)
+            };
             if raw_id >= SIZE as u32 {
                 return None;
             }
@@ -571,8 +575,12 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
         // SAFETY: `self.used` points to a valid, aligned, initialised, dereferenceable, readable
         // instance of `UsedRing`.
         unsafe {
-            raw_id = (*self.used.as_ptr()).ring[last_used_slot as usize].id;
-            len = (*self.used.as_ptr()).ring[last_used_slot as usize].len;
+            raw_id = (*self.used.as_ptr()).ring[last_used_slot as usize]
+                .id
+                .load(Ordering::Relaxed);
+            len = (*self.used.as_ptr()).ring[last_used_slot as usize]
+                .len
+                .load(Ordering::Relaxed);
         }
 
         if raw_id >= SIZE as u32 {
@@ -852,7 +860,7 @@ struct AvailRing<const SIZE: usize> {
     flags: AtomicU16,
     /// A driver MUST NOT decrement the idx.
     idx: AtomicU16,
-    ring: [u16; SIZE],
+    ring: [AtomicU16; SIZE],
     /// Only used if `VIRTIO_F_EVENT_IDX` is negotiated.
     used_event: AtomicU16,
 }
@@ -872,8 +880,8 @@ struct UsedRing<const SIZE: usize> {
 #[repr(C)]
 #[derive(Debug)]
 struct UsedElem {
-    id: u32,
-    len: u32,
+    id: AtomicU32,
+    len: AtomicU32,
 }
 
 /// Validates one buffer's length and returns the updated total byte count of the descriptor chain.
@@ -961,7 +969,8 @@ pub(crate) fn fake_read_write_queue<const QUEUE_SIZE: usize>(
         // The fake device always uses descriptors in order, like VIRTIO_F_IN_ORDER, so
         // `used_ring.idx` marks the next descriptor we should take from the available ring.
         let next_slot = (*used_ring).idx.load(Ordering::Acquire) & (QUEUE_SIZE as u16 - 1);
-        let head_descriptor_index = (*available_ring).ring[next_slot as usize];
+        let head_descriptor_index =
+            (*available_ring).ring[next_slot as usize].load(Ordering::Relaxed);
         let mut descriptor = &(*descriptors)[head_descriptor_index as usize];
 
         let output;
@@ -1059,8 +1068,12 @@ pub(crate) fn fake_read_write_queue<const QUEUE_SIZE: usize>(
 
         // Mark the buffer as used. `len` is the number of bytes written to device-writable
         // descriptors (Virtio v1.4 2.7.8.2 Device Requirements: The Virtqueue Used Ring).
-        (*used_ring).ring[next_slot as usize].id = head_descriptor_index.into();
-        (*used_ring).ring[next_slot as usize].len = output.len() as u32;
+        (*used_ring).ring[next_slot as usize]
+            .id
+            .store(head_descriptor_index.into(), Ordering::Relaxed);
+        (*used_ring).ring[next_slot as usize]
+            .len
+            .store(output.len() as u32, Ordering::Relaxed);
         (*used_ring).idx.fetch_add(1, Ordering::AcqRel);
 
         true
@@ -1204,7 +1217,7 @@ mod tests {
         // Safe because the various parts of the queue are properly aligned, dereferenceable and
         // initialised, and nothing else is accessing them at the same time.
         unsafe {
-            let first_descriptor_index = (*queue.avail.as_ptr()).ring[0];
+            let first_descriptor_index = (*queue.avail.as_ptr()).ring[0].load(Ordering::Relaxed);
             assert_eq!(first_descriptor_index, token);
             assert_eq!(
                 (*queue.desc.as_ptr())[first_descriptor_index as usize].len,
@@ -1272,7 +1285,7 @@ mod tests {
         // Safe because the various parts of the queue are properly aligned, dereferenceable and
         // initialised, and nothing else is accessing them at the same time.
         unsafe {
-            let indirect_descriptor_index = (*queue.avail.as_ptr()).ring[0];
+            let indirect_descriptor_index = (*queue.avail.as_ptr()).ring[0].load(Ordering::Relaxed);
             assert_eq!(indirect_descriptor_index, token);
             assert_eq!(
                 (*queue.desc.as_ptr())[indirect_descriptor_index as usize].len as usize,
@@ -1429,8 +1442,8 @@ mod tests {
         // SAFETY: Single-threaded test access to the simulated device's `UsedRing`.
         unsafe {
             let used = queue.used.as_ptr();
-            (*used).ring[0].id = 0x0001_0000;
-            (*used).ring[0].len = 4;
+            (*used).ring[0].id.store(0x0001_0000, Ordering::Relaxed);
+            (*used).ring[0].len.store(4, Ordering::Relaxed);
             (*used).idx.store(1, Ordering::Release);
             assert_eq!(queue.peek_used(), None);
             assert_eq!(
@@ -1438,14 +1451,14 @@ mod tests {
                 Err(Error::IoError)
             );
 
-            (*used).ring[0].id = 4;
+            (*used).ring[0].id.store(4, Ordering::Relaxed);
             assert_eq!(queue.peek_used(), None);
             assert_eq!(
                 queue.pop_used(tok, &[], &mut [&mut out]),
                 Err(Error::IoError)
             );
 
-            (*used).ring[0].id = u32::from(tok);
+            (*used).ring[0].id.store(u32::from(tok), Ordering::Relaxed);
             assert_eq!(queue.pop_used(tok, &[], &mut [&mut out]), Ok(4));
         }
     }
@@ -1468,8 +1481,8 @@ mod tests {
         // SAFETY: Single-threaded test access to the simulated device's `UsedRing`.
         unsafe {
             let used = queue.used.as_ptr();
-            (*used).ring[0].id = 2;
-            (*used).ring[0].len = 0;
+            (*used).ring[0].id.store(2, Ordering::Relaxed);
+            (*used).ring[0].len.store(0, Ordering::Relaxed);
             (*used).idx.store(1, Ordering::Release);
             assert_eq!(queue.peek_used(), None);
             assert_eq!(
@@ -1477,13 +1490,13 @@ mod tests {
                 Err(Error::WrongToken)
             );
 
-            (*used).ring[0].id = u32::from(tok);
-            (*used).ring[0].len = 4;
+            (*used).ring[0].id.store(u32::from(tok), Ordering::Relaxed);
+            (*used).ring[0].len.store(4, Ordering::Relaxed);
             assert_eq!(queue.pop_used(tok, &[], &mut [&mut out]), Ok(4));
             assert!(!queue.active_heads[usize::from(tok)]);
 
-            (*used).ring[1].id = u32::from(tok);
-            (*used).ring[1].len = 0;
+            (*used).ring[1].id.store(u32::from(tok), Ordering::Relaxed);
+            (*used).ring[1].len.store(0, Ordering::Relaxed);
             (*used).idx.store(2, Ordering::Release);
             assert_eq!(queue.peek_used(), None);
             assert_eq!(
@@ -1517,8 +1530,8 @@ mod tests {
         // SAFETY: Single-threaded test access to the simulated device's `UsedRing`.
         unsafe {
             let used = queue.used.as_ptr();
-            (*used).ring[0].id = u32::from(tok);
-            (*used).ring[0].len = 9;
+            (*used).ring[0].id.store(u32::from(tok), Ordering::Relaxed);
+            (*used).ring[0].len.store(9, Ordering::Relaxed);
             (*used).idx.store(1, Ordering::Release);
             assert_eq!(
                 queue.pop_used(tok, &[&req], &mut [&mut out_a, &mut out_b]),
@@ -1527,15 +1540,17 @@ mod tests {
             assert!(queue.active_heads[usize::from(tok)]);
             assert_eq!(queue.num_used, 4);
 
-            (*used).ring[0].len = 8;
+            (*used).ring[0].len.store(8, Ordering::Relaxed);
             assert_eq!(
                 queue.pop_used(tok, &[&req], &mut [&mut out_a, &mut out_b]),
                 Ok(8)
             );
             assert_eq!(queue.writable_caps[usize::from(tok)], 0);
 
-            (*used).ring[1].id = u32::from(tok_ro);
-            (*used).ring[1].len = 1;
+            (*used).ring[1]
+                .id
+                .store(u32::from(tok_ro), Ordering::Relaxed);
+            (*used).ring[1].len.store(1, Ordering::Relaxed);
             (*used).idx.store(2, Ordering::Release);
             assert_eq!(
                 queue.pop_used(tok_ro, &[&req], &mut []),
@@ -1543,7 +1558,7 @@ mod tests {
             );
             assert!(queue.active_heads[usize::from(tok_ro)]);
 
-            (*used).ring[1].len = 0;
+            (*used).ring[1].len.store(0, Ordering::Relaxed);
             assert_eq!(queue.pop_used(tok_ro, &[&req], &mut []), Ok(0));
         }
     }
