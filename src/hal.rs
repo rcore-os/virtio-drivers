@@ -51,7 +51,7 @@ impl<H: Hal> Dma<H> {
     /// Returns a pointer to the given offset within the DMA region.
     pub fn vaddr(&self, offset: usize) -> NonNull<u8> {
         assert!(offset < self.pages * PAGE_SIZE);
-        NonNull::new((self.vaddr.as_ptr() as usize + offset) as _).unwrap()
+        NonNull::new(self.vaddr.as_ptr().wrapping_add(offset)).unwrap()
     }
 
     /// Returns a pointer to the entire DMA region as a slice.
