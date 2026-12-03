@@ -61,6 +61,8 @@ pub struct VirtQueue<H: Hal, const SIZE: usize> {
     desc_shadow: [Descriptor; SIZE],
     /// Whether each descriptor index is currently the head of an active in-flight chain.
     active_heads: [bool; SIZE],
+    /// Total device-writable byte capacity for each active head (`<= u32::MAX`).
+    writable_caps: [u32; SIZE],
     /// Our trusted copy of `avail.idx`.
     avail_idx: u16,
     last_used_idx: u16,
@@ -144,6 +146,7 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
             free_head: 0,
             desc_shadow,
             active_heads: [false; SIZE],
+            writable_caps: [0; SIZE],
             avail_idx: 0,
             last_used_idx: 0,
             event_idx,
@@ -192,9 +195,11 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
         for buf in inputs.iter() {
             total_bytes = validate_chain_buf_len(total_bytes, buf.len())?;
         }
+        let readable_bytes = total_bytes;
         for buf in outputs.iter() {
             total_bytes = validate_chain_buf_len(total_bytes, buf.len())?;
         }
+        let writable_cap = total_bytes - readable_bytes;
 
         #[cfg(feature = "alloc")]
         let head = if self.indirect && descriptors_needed > 1 {
@@ -206,6 +211,7 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
         let head = self.add_direct(inputs, outputs);
 
         self.active_heads[usize::from(head)] = true;
+        self.writable_caps[usize::from(head)] = writable_cap;
 
         let avail_slot = self.avail_idx & (SIZE as u16 - 1);
         // SAFETY: `self.avail` is properly aligned, dereferenceable and initialised.
@@ -578,12 +584,16 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
             // The device used a different or inactive descriptor chain.
             return Err(Error::WrongToken);
         }
+        if len > self.writable_caps[usize::from(index)] {
+            return Err(Error::IoError);
+        }
 
         // SAFETY: The caller ensures the buffers are valid and match the descriptor.
         unsafe {
             self.recycle_descriptors(index, inputs, outputs);
         }
         self.active_heads[usize::from(index)] = false;
+        self.writable_caps[usize::from(index)] = 0;
         self.last_used_idx = self.last_used_idx.wrapping_add(1);
 
         if self.event_idx {
@@ -954,7 +964,6 @@ pub(crate) fn fake_read_write_queue<const QUEUE_SIZE: usize>(
         let head_descriptor_index = (*available_ring).ring[next_slot as usize];
         let mut descriptor = &(*descriptors)[head_descriptor_index as usize];
 
-        let input_length;
         let output;
         if descriptor.flags.contains(DescFlags::INDIRECT) {
             // The descriptor shouldn't have any other flags if it is indirect.
@@ -984,7 +993,6 @@ pub(crate) fn fake_read_write_queue<const QUEUE_SIZE: usize>(
 
                 indirect_descriptor_index += 1;
             }
-            input_length = input.len();
 
             // Let the test handle the request.
             output = handler(input);
@@ -1021,7 +1029,6 @@ pub(crate) fn fake_read_write_queue<const QUEUE_SIZE: usize>(
                     break;
                 }
             }
-            input_length = input.len();
 
             // Let the test handle the request.
             output = handler(input);
@@ -1050,9 +1057,10 @@ pub(crate) fn fake_read_write_queue<const QUEUE_SIZE: usize>(
             assert_eq!(remaining_output.len(), 0);
         }
 
-        // Mark the buffer as used.
+        // Mark the buffer as used. `len` is the number of bytes written to device-writable
+        // descriptors (Virtio v1.4 2.7.8.2 Device Requirements: The Virtqueue Used Ring).
         (*used_ring).ring[next_slot as usize].id = head_descriptor_index.into();
-        (*used_ring).ring[next_slot as usize].len = (input_length + output.len()) as u32;
+        (*used_ring).ring[next_slot as usize].len = output.len() as u32;
         (*used_ring).idx.fetch_add(1, Ordering::AcqRel);
 
         true
@@ -1483,6 +1491,60 @@ mod tests {
                 Err(Error::WrongToken)
             );
             assert_eq!(queue.num_used, 0);
+        }
+    }
+
+    #[test]
+    fn pop_used_rejects_oversized_len() {
+        let state = Arc::new(Mutex::new(State::new(vec![QueueStatus::default()], ())));
+        let mut transport = FakeTransport {
+            device_type: DeviceType::Block,
+            max_queue_size: 4,
+            device_features: 0,
+            state,
+        };
+        let mut queue =
+            VirtQueue::<FakeHal, 4>::new(&mut transport, 0, false, false, false).unwrap();
+
+        let req = [1u8; 4];
+        let mut out_a = [0u8; 4];
+        let mut out_b = [0u8; 4];
+        // SAFETY: `req`, `out_a`, and `out_b` remain valid until `pop_used` succeeds below.
+        let tok = unsafe { queue.add(&[&req], &mut [&mut out_a, &mut out_b]) }.unwrap();
+        // SAFETY: `req` remains valid until `pop_used` succeeds below.
+        let tok_ro = unsafe { queue.add(&[&req], &mut []) }.unwrap();
+
+        // SAFETY: Single-threaded test access to the simulated device's `UsedRing`.
+        unsafe {
+            let used = queue.used.as_ptr();
+            (*used).ring[0].id = u32::from(tok);
+            (*used).ring[0].len = 9;
+            (*used).idx.store(1, Ordering::Release);
+            assert_eq!(
+                queue.pop_used(tok, &[&req], &mut [&mut out_a, &mut out_b]),
+                Err(Error::IoError)
+            );
+            assert!(queue.active_heads[usize::from(tok)]);
+            assert_eq!(queue.num_used, 4);
+
+            (*used).ring[0].len = 8;
+            assert_eq!(
+                queue.pop_used(tok, &[&req], &mut [&mut out_a, &mut out_b]),
+                Ok(8)
+            );
+            assert_eq!(queue.writable_caps[usize::from(tok)], 0);
+
+            (*used).ring[1].id = u32::from(tok_ro);
+            (*used).ring[1].len = 1;
+            (*used).idx.store(2, Ordering::Release);
+            assert_eq!(
+                queue.pop_used(tok_ro, &[&req], &mut []),
+                Err(Error::IoError)
+            );
+            assert!(queue.active_heads[usize::from(tok_ro)]);
+
+            (*used).ring[1].len = 0;
+            assert_eq!(queue.pop_used(tok_ro, &[&req], &mut []), Ok(0));
         }
     }
 }
