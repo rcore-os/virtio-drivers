@@ -59,6 +59,8 @@ pub struct VirtQueue<H: Hal, const SIZE: usize> {
     free_head: u16,
     /// Our trusted copy of `desc` that the device can't access.
     desc_shadow: [Descriptor; SIZE],
+    /// Whether each descriptor index is currently the head of an active in-flight chain.
+    active_heads: [bool; SIZE],
     /// Our trusted copy of `avail.idx`.
     avail_idx: u16,
     last_used_idx: u16,
@@ -141,6 +143,7 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
             num_used: 0,
             free_head: 0,
             desc_shadow,
+            active_heads: [false; SIZE],
             avail_idx: 0,
             last_used_idx: 0,
             event_idx,
@@ -201,6 +204,8 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
         };
         #[cfg(not(feature = "alloc"))]
         let head = self.add_direct(inputs, outputs);
+
+        self.active_heads[usize::from(head)] = true;
 
         let avail_slot = self.avail_idx & (SIZE as u16 - 1);
         // SAFETY: `self.avail` is properly aligned, dereferenceable and initialised.
@@ -401,7 +406,7 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
     }
 
     /// Returns the descriptor index (a.k.a. token) of the next used element without popping it, or
-    /// `None` if the used ring is empty or its head index is out of range.
+    /// `None` if the used ring is empty or its head index is out of range or not an active head.
     pub fn peek_used(&self) -> Option<u16> {
         if self.can_pop() {
             let last_used_slot = self.last_used_idx & (SIZE as u16 - 1);
@@ -411,7 +416,11 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
             if raw_id >= SIZE as u32 {
                 return None;
             }
-            Some(raw_id as u16)
+            let id = raw_id as u16;
+            if !self.active_heads[usize::from(id)] {
+                return None;
+            }
+            Some(id)
         } else {
             None
         }
@@ -565,8 +574,8 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
         }
         let index = raw_id as u16;
 
-        if index != token {
-            // The device used a different descriptor chain to the one we were expecting.
+        if index != token || !self.active_heads[usize::from(index)] {
+            // The device used a different or inactive descriptor chain.
             return Err(Error::WrongToken);
         }
 
@@ -574,6 +583,7 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
         unsafe {
             self.recycle_descriptors(index, inputs, outputs);
         }
+        self.active_heads[usize::from(index)] = false;
         self.last_used_idx = self.last_used_idx.wrapping_add(1);
 
         if self.event_idx {
@@ -1429,6 +1439,50 @@ mod tests {
 
             (*used).ring[0].id = u32::from(tok);
             assert_eq!(queue.pop_used(tok, &[], &mut [&mut out]), Ok(4));
+        }
+    }
+
+    #[test]
+    fn used_elem_rejects_inactive_head() {
+        let state = Arc::new(Mutex::new(State::new(vec![QueueStatus::default()], ())));
+        let mut transport = FakeTransport {
+            device_type: DeviceType::Block,
+            max_queue_size: 4,
+            device_features: 0,
+            state,
+        };
+        let mut queue =
+            VirtQueue::<FakeHal, 4>::new(&mut transport, 0, false, false, false).unwrap();
+        let mut out = [0u8; 8];
+        // SAFETY: `out` remains valid and unaliased until `pop_used` completes below.
+        let tok = unsafe { queue.add(&[], &mut [&mut out]) }.unwrap();
+
+        // SAFETY: Single-threaded test access to the simulated device's `UsedRing`.
+        unsafe {
+            let used = queue.used.as_ptr();
+            (*used).ring[0].id = 2;
+            (*used).ring[0].len = 0;
+            (*used).idx.store(1, Ordering::Release);
+            assert_eq!(queue.peek_used(), None);
+            assert_eq!(
+                queue.pop_used(2, &[], &mut [&mut out]),
+                Err(Error::WrongToken)
+            );
+
+            (*used).ring[0].id = u32::from(tok);
+            (*used).ring[0].len = 4;
+            assert_eq!(queue.pop_used(tok, &[], &mut [&mut out]), Ok(4));
+            assert!(!queue.active_heads[usize::from(tok)]);
+
+            (*used).ring[1].id = u32::from(tok);
+            (*used).ring[1].len = 0;
+            (*used).idx.store(2, Ordering::Release);
+            assert_eq!(queue.peek_used(), None);
+            assert_eq!(
+                queue.pop_used(tok, &[], &mut [&mut out]),
+                Err(Error::WrongToken)
+            );
+            assert_eq!(queue.num_used, 0);
         }
     }
 }
