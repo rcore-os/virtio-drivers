@@ -23,7 +23,7 @@ use core::mem::{size_of, take};
 #[cfg(test)]
 use core::ptr;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicU16, Ordering, fence};
+use core::sync::atomic::{AtomicU16, AtomicU32, Ordering, fence};
 use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout};
 
 /// The mechanism for bulk data transport on virtio devices.
@@ -197,7 +197,7 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
         let avail_slot = self.avail_idx & (SIZE as u16 - 1);
         // SAFETY: `self.avail` is properly aligned, dereferenceable and initialised.
         unsafe {
-            (*self.avail.as_ptr()).ring[avail_slot as usize] = head;
+            (*self.avail.as_ptr()).ring[avail_slot as usize].store(head, Ordering::Relaxed);
         }
 
         // Write barrier so that device sees changes to descriptor table and available ring before
@@ -399,7 +399,11 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
             let last_used_slot = self.last_used_idx & (SIZE as u16 - 1);
             // SAFETY: `self.used` points to a valid, aligned, initialised, dereferenceable,
             // readable instance of `UsedRing`.
-            Some(unsafe { (*self.used.as_ptr()).ring[last_used_slot as usize].id as u16 })
+            Some(unsafe {
+                (*self.used.as_ptr()).ring[last_used_slot as usize]
+                    .id
+                    .load(Ordering::Relaxed) as u16
+            })
         } else {
             None
         }
@@ -544,8 +548,12 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
         // SAFETY: `self.used` points to a valid, aligned, initialised, dereferenceable, readable
         // instance of `UsedRing`.
         unsafe {
-            index = (*self.used.as_ptr()).ring[last_used_slot as usize].id as u16;
-            len = (*self.used.as_ptr()).ring[last_used_slot as usize].len;
+            index = (*self.used.as_ptr()).ring[last_used_slot as usize]
+                .id
+                .load(Ordering::Relaxed) as u16;
+            len = (*self.used.as_ptr()).ring[last_used_slot as usize]
+                .len
+                .load(Ordering::Relaxed);
         }
 
         if index != token {
@@ -815,7 +823,7 @@ struct AvailRing<const SIZE: usize> {
     flags: AtomicU16,
     /// A driver MUST NOT decrement the idx.
     idx: AtomicU16,
-    ring: [u16; SIZE],
+    ring: [AtomicU16; SIZE],
     /// Only used if `VIRTIO_F_EVENT_IDX` is negotiated.
     used_event: AtomicU16,
 }
@@ -835,8 +843,8 @@ struct UsedRing<const SIZE: usize> {
 #[repr(C)]
 #[derive(Debug)]
 struct UsedElem {
-    id: u32,
-    len: u32,
+    id: AtomicU32,
+    len: AtomicU32,
 }
 
 struct InputOutputIter<'a, 'b> {
@@ -908,7 +916,8 @@ pub(crate) fn fake_read_write_queue<const QUEUE_SIZE: usize>(
         // The fake device always uses descriptors in order, like VIRTIO_F_IN_ORDER, so
         // `used_ring.idx` marks the next descriptor we should take from the available ring.
         let next_slot = (*used_ring).idx.load(Ordering::Acquire) & (QUEUE_SIZE as u16 - 1);
-        let head_descriptor_index = (*available_ring).ring[next_slot as usize];
+        let head_descriptor_index =
+            (*available_ring).ring[next_slot as usize].load(Ordering::Relaxed);
         let mut descriptor = &(*descriptors)[head_descriptor_index as usize];
 
         let input_length;
@@ -1008,8 +1017,12 @@ pub(crate) fn fake_read_write_queue<const QUEUE_SIZE: usize>(
         }
 
         // Mark the buffer as used.
-        (*used_ring).ring[next_slot as usize].id = head_descriptor_index.into();
-        (*used_ring).ring[next_slot as usize].len = (input_length + output.len()) as u32;
+        (*used_ring).ring[next_slot as usize]
+            .id
+            .store(head_descriptor_index.into(), Ordering::Relaxed);
+        (*used_ring).ring[next_slot as usize]
+            .len
+            .store((input_length + output.len()) as u32, Ordering::Relaxed);
         (*used_ring).idx.fetch_add(1, Ordering::AcqRel);
 
         true
@@ -1115,7 +1128,7 @@ mod tests {
         // Safe because the various parts of the queue are properly aligned, dereferenceable and
         // initialised, and nothing else is accessing them at the same time.
         unsafe {
-            let first_descriptor_index = (*queue.avail.as_ptr()).ring[0];
+            let first_descriptor_index = (*queue.avail.as_ptr()).ring[0].load(Ordering::Relaxed);
             assert_eq!(first_descriptor_index, token);
             assert_eq!(
                 (*queue.desc.as_ptr())[first_descriptor_index as usize].len,
@@ -1183,7 +1196,7 @@ mod tests {
         // Safe because the various parts of the queue are properly aligned, dereferenceable and
         // initialised, and nothing else is accessing them at the same time.
         unsafe {
-            let indirect_descriptor_index = (*queue.avail.as_ptr()).ring[0];
+            let indirect_descriptor_index = (*queue.avail.as_ptr()).ring[0].load(Ordering::Relaxed);
             assert_eq!(indirect_descriptor_index, token);
             assert_eq!(
                 (*queue.desc.as_ptr())[indirect_descriptor_index as usize].len as usize,
