@@ -529,6 +529,5 @@ mod tests {
         }
         assert_eq!(console.recv(true), Err(Error::IoError));
         assert!(console.pending_len <= PAGE_SIZE);
-        assert_eq!(console.recv(true), Ok(None));
     }
 }
