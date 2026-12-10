@@ -90,6 +90,9 @@ pub enum PciError {
     /// The device reported an invalid BAR type.
     #[error("Invalid PCI BAR type")]
     InvalidBarType,
+    /// The MMIO region is the wrong size for the CAM.
+    #[error("Invalid MMIO region size for CAM")]
+    InvalidSize,
 }
 
 /// The root complex of a PCI bus.
@@ -367,7 +370,7 @@ pub struct MmioCam<'a> {
     cam: Cam,
 }
 
-impl MmioCam<'_> {
+impl<'a> MmioCam<'a> {
     /// Wraps the PCI root complex with the given MMIO base address.
     ///
     /// Panics if the base address is not aligned to a 4-byte boundary.
@@ -390,6 +393,21 @@ impl MmioCam<'_> {
                 ))
             },
             cam,
+        }
+    }
+
+    /// Wraps the PCI root complex with the given MMIO region.
+    ///
+    /// Returns [`PciError::InvalidSize`] if the length of the given `region` doesn't match that
+    /// expected for the given `cam`.
+    pub fn new_from_unique(
+        region: UniqueMmioPointer<'a, [ReadPureWrite<u32>]>,
+        cam: Cam,
+    ) -> Result<Self, PciError> {
+        if region.len() * size_of::<u32>() == cam.size() as usize {
+            Ok(Self { mmio: region, cam })
+        } else {
+            Err(PciError::InvalidSize)
         }
     }
 }
