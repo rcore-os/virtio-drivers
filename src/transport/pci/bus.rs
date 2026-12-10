@@ -382,13 +382,14 @@ impl<'a> MmioCam<'a> {
     /// valid for the lifetime `'a`, which implies that no Rust references may be used to access any
     /// of the memory region at least during that lifetime.
     pub unsafe fn new(mmio_base: *mut u8, cam: Cam) -> Self {
-        assert!(mmio_base as usize & 0x3 == 0);
+        let mmio_base = NonNull::new(mmio_base.cast::<ReadPureWrite<u32>>()).unwrap();
+        assert!(mmio_base.is_aligned());
         Self {
             // SAFETY: The caller promised that `mmio_base` is a valid pointer to an MMIO region of
             // sufficient size and lifetime.
             mmio: unsafe {
                 UniqueMmioPointer::new(NonNull::slice_from_raw_parts(
-                    NonNull::new(mmio_base as *mut ReadPureWrite<u32>).unwrap(),
+                    mmio_base,
                     cam.size() as usize / size_of::<u32>(),
                 ))
             },
