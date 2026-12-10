@@ -101,7 +101,12 @@ impl PciTransport {
     /// root controller.
     ///
     /// The PCI device must already have had its BARs allocated.
-    pub fn new<H: Hal, C: ConfigurationAccess>(
+    ///
+    /// # Safety
+    ///
+    /// You must not create more than one driver instance for the same device function
+    /// simultaneously, or access the device function in any other way while this driver exists.
+    pub unsafe fn new<H: Hal, C: ConfigurationAccess>(
         root: &mut PciRoot<C>,
         device_function: DeviceFunction,
     ) -> Result<Self, VirtioPciError> {
@@ -163,14 +168,15 @@ impl PciTransport {
             }
         }
 
-        let common_cfg = get_bar_region::<H, _, _>(
-            root,
-            device_function,
-            &common_cfg.ok_or(VirtioPciError::MissingCommonConfig)?,
-        )?;
-        // SAFETY: `get_bar_region` should always return a valid MMIO region, assuming the PCI root
-        // is behaving.
-        let common_cfg = unsafe { UniqueMmioPointer::new(common_cfg) };
+        // SAFETY: The caller promises not to construct more than one driver for the same device
+        // function, and we only get this structure once here.
+        let common_cfg = unsafe {
+            get_bar_region::<H, _, _>(
+                root,
+                device_function,
+                &common_cfg.ok_or(VirtioPciError::MissingCommonConfig)?,
+            )
+        }?;
 
         let notify_cfg = notify_cfg.ok_or(VirtioPciError::MissingNotifyConfig)?;
         if notify_off_multiplier % 2 != 0 {
@@ -178,30 +184,25 @@ impl PciTransport {
                 notify_off_multiplier,
             ));
         }
-        let notify_region = get_bar_region_slice::<H, _, _>(root, device_function, &notify_cfg)?;
-        // SAFETY: `get_bar_region` should always return a valid MMIO region, assuming the PCI root
-        // is behaving.
-        let notify_region = unsafe { UniqueMmioPointer::new(notify_region) };
+        // SAFETY: The caller promises not to construct more than one driver for the same device
+        // function, and we only get this structure once here.
+        let notify_region =
+            unsafe { get_bar_region_slice::<H, _, _>(root, device_function, &notify_cfg) }?;
 
-        let isr_status = get_bar_region::<H, _, _>(
-            root,
-            device_function,
-            &isr_cfg.ok_or(VirtioPciError::MissingIsrConfig)?,
-        )?;
-        // SAFETY: `get_bar_region` should always return a valid MMIO region, assuming the PCI root
-        // is behaving.
-        let isr_status = unsafe { UniqueMmioPointer::new(isr_status) };
+        // SAFETY: The caller promises not to construct more than one driver for the same device
+        // function, and we only get this structure once here.
+        let isr_status = unsafe {
+            get_bar_region::<H, _, _>(
+                root,
+                device_function,
+                &isr_cfg.ok_or(VirtioPciError::MissingIsrConfig)?,
+            )
+        }?;
 
         let config_space = if let Some(device_cfg) = device_cfg {
-            // SAFETY: `get_bar_region_slice` should always return a valid MMIO region, assuming the
-            // PCI root is behaving.
-            Some(unsafe {
-                UniqueMmioPointer::new(get_bar_region_slice::<H, _, _>(
-                    root,
-                    device_function,
-                    &device_cfg,
-                )?)
-            })
+            // SAFETY: The caller promises not to construct more than one driver for the same device
+            // function, and we only get this structure once here.
+            Some(unsafe { get_bar_region_slice::<H, _, _>(root, device_function, &device_cfg) }?)
         } else {
             None
         };
@@ -415,11 +416,75 @@ pub(crate) struct VirtioCapabilityInfo {
     pub length: u32,
 }
 
-fn get_bar_region<H: Hal, T, C: ConfigurationAccess>(
+/// Converts a physical address of an MMIO region to a pointer that can be used to access it, by
+/// calling out to the HAL to map it.
+///
+/// # Safety
+///
+/// The physical address and length must be that of a valid MMIO region of the given type.
+unsafe fn physical_address_to_pointer<H: Hal, T>(
+    paddr: PhysAddr,
+    length: usize,
+) -> Result<NonNull<T>, VirtioPciError> {
+    // SAFETY: The caller promised that the physical address and length were valid.
+    let pointer = unsafe { H::mmio_phys_to_virt(paddr, length) };
+    let pointer = pointer.cast::<T>();
+    if !pointer.is_aligned() {
+        return Err(VirtioPciError::Misaligned {
+            address: pointer.as_ptr() as usize,
+            alignment: align_of::<T>(),
+        });
+    }
+    Ok(pointer)
+}
+
+/// Converts a physical address of an MMIO region to a unique owned MMIO pointer that can be used to
+/// access it, by calling out to the HAL to map it.
+///
+/// # Safety
+///
+/// The physical address and length must be that of a valid MMIO region of the given type, that is
+/// not accessed in any other way while the returned pointer is live.
+unsafe fn physical_address_to_mmio_pointer<H: Hal, T>(
+    paddr: PhysAddr,
+    length: usize,
+) -> Result<UniqueMmioPointer<'static, T>, VirtioPciError> {
+    if size_of::<T>() > length {
+        return Err(VirtioPciError::BarOffsetOutOfRange);
+    }
+    // SAFETY: The caller promised that the physical address and length were valid.
+    let pointer = unsafe { physical_address_to_pointer::<H, T>(paddr, length) }?;
+    // SAFETY: `mmio_phys_to_virt` promises to return a valid pointer to the MMIO region with no
+    // aliases. The caller promised that nothing else accesses the region.
+    Ok(unsafe { UniqueMmioPointer::new(pointer) })
+}
+
+/// Converts a physical address of an MMIO region to a unique owned MMIO pointer that can be used to
+/// access it, by calling out to the HAL to map it.
+///
+/// # Safety
+///
+/// The physical address and length must be that of a valid MMIO region of the given type, that is
+/// not accessed in any other way while the returned pointer is live.
+unsafe fn physical_address_to_mmio_slice<H: Hal, T>(
+    paddr: PhysAddr,
+    length: usize,
+) -> Result<UniqueMmioPointer<'static, [T]>, VirtioPciError> {
+    // SAFETY: The caller promised that the physical address and length were valid.
+    let pointer = unsafe { physical_address_to_pointer::<H, T>(paddr, length) }?;
+    let pointer = NonNull::slice_from_raw_parts(pointer, length / size_of::<T>());
+    // SAFETY: `mmio_phys_to_virt` promises to return a valid pointer to the MMIO region with no
+    // aliases. The caller promised that nothing else accesses the region.
+    Ok(unsafe { UniqueMmioPointer::new(pointer) })
+}
+
+/// Gets the physical address and length for a structure within some BAR of the given device
+/// function on the given PCI root.
+fn get_bar_region_physical<C: ConfigurationAccess>(
     root: &mut PciRoot<C>,
     device_function: DeviceFunction,
     struct_info: &VirtioCapabilityInfo,
-) -> Result<NonNull<T>, VirtioPciError> {
+) -> Result<(PhysAddr, usize), VirtioPciError> {
     let bar_info = root
         .bar_info(device_function, struct_info.bar)?
         .ok_or(VirtioPciError::BarNotAllocated(struct_info.bar))?;
@@ -432,34 +497,58 @@ fn get_bar_region<H: Hal, T, C: ConfigurationAccess>(
     let region_end = u64::from(struct_info.offset) + u64::from(struct_info.length);
     let length =
         usize::try_from(struct_info.length).map_err(|_| VirtioPciError::BarOffsetOutOfRange)?;
-    if region_end > bar_size || size_of::<T>() > length {
+    if region_end > bar_size {
         return Err(VirtioPciError::BarOffsetOutOfRange);
     }
     let paddr_end = bar_address
         .checked_add(region_end)
         .ok_or(VirtioPciError::BarOffsetOutOfRange)?;
     let paddr = paddr_end - u64::from(struct_info.length);
-    // SAFETY: The paddr and size describe a valid MMIO region, at least according to the PCI bus.
-    let vaddr = unsafe { H::mmio_phys_to_virt(paddr, length) };
-    if !(vaddr.as_ptr() as usize).is_multiple_of(align_of::<T>()) {
-        return Err(VirtioPciError::Misaligned {
-            address: vaddr.as_ptr() as usize,
-            alignment: align_of::<T>(),
-        });
-    }
-    Ok(vaddr.cast())
+    Ok((paddr, length))
 }
 
-fn get_bar_region_slice<H: Hal, T, C: ConfigurationAccess>(
+/// Gets the physical address and length of a structure within some BAR of the given device function
+/// on the given PCI root, calls the HAL to map it to a virtual address, and returns a unique owned
+/// MMIO pointer that can be used to access it.
+///
+/// # Safety
+///
+/// The PCI BAR must return a valid physical MMIO region.
+///
+/// This must not be called again for the same structure while the returned `UniqueMmioPointer`
+/// still lives, nor must it be accessed some other way.
+unsafe fn get_bar_region<H: Hal, T, C: ConfigurationAccess>(
     root: &mut PciRoot<C>,
     device_function: DeviceFunction,
     struct_info: &VirtioCapabilityInfo,
-) -> Result<NonNull<[T]>, VirtioPciError> {
-    let ptr = get_bar_region::<H, T, C>(root, device_function, struct_info)?;
-    Ok(NonNull::slice_from_raw_parts(
-        ptr,
-        struct_info.length as usize / size_of::<T>(),
-    ))
+) -> Result<UniqueMmioPointer<'static, T>, VirtioPciError> {
+    let (paddr, length) = get_bar_region_physical(root, device_function, struct_info)?;
+    // SAFETY: The paddr and size describe a valid MMIO region, at least according to the PCI bus.
+    // The caller promises not to call this or access the region any other way while the returned
+    // pointer is live.
+    unsafe { physical_address_to_mmio_pointer::<H, T>(paddr, length) }
+}
+
+/// Gets the physical address and length of a slice structure within some BAR of the given device
+/// function on the given PCI root, calls the HAL to map it to a virtual address, and returns a
+/// unique owned MMIO pointer that can be used to access it.
+///
+/// # Safety
+///
+/// The PCI BAR must return a valid physical MMIO region.
+///
+/// This must not be called again for the same structure while the returned `UniqueMmioPointer`
+/// still lives.
+unsafe fn get_bar_region_slice<H: Hal, T, C: ConfigurationAccess>(
+    root: &mut PciRoot<C>,
+    device_function: DeviceFunction,
+    struct_info: &VirtioCapabilityInfo,
+) -> Result<UniqueMmioPointer<'static, [T]>, VirtioPciError> {
+    let (paddr, length) = get_bar_region_physical(root, device_function, struct_info)?;
+    // SAFETY: The paddr and size describe a valid MMIO region, at least according to the PCI bus.
+    // The caller promises not to call this or access the region any other way while the returned
+    // pointer is live.
+    unsafe { physical_address_to_mmio_slice::<H, T>(paddr, length) }
 }
 
 /// An error encountered initialising a VirtIO PCI transport.
@@ -598,23 +687,32 @@ mod tests {
         };
         let mut root = PciRoot::new(FakeCam::with_bar64(df, 0x1000_0000, 0x1000));
         assert_eq!(
-            get_bar_region::<FakeHal, u32, _>(&mut root, df, &cap(0x8000_0000, 0x8000_0000)),
+            // SAFETY: We never use the UniqueMmioPointer if it is returned.
+            unsafe {
+                get_bar_region::<FakeHal, u32, _>(&mut root, df, &cap(0x8000_0000, 0x8000_0000))
+            },
             Err(VirtioPciError::BarOffsetOutOfRange)
         );
         assert_eq!(
-            get_bar_region::<FakeHal, u32, _>(&mut root, df, &cap(0xffff_fff0, 0x20)),
+            // SAFETY: We never use the UniqueMmioPointer if it is returned.
+            unsafe { get_bar_region::<FakeHal, u32, _>(&mut root, df, &cap(0xffff_fff0, 0x20)) },
             Err(VirtioPciError::BarOffsetOutOfRange)
         );
-        let ptr = get_bar_region::<FakeHal, u32, _>(&mut root, df, &cap(0x0f00, 0x0100)).unwrap();
-        assert_eq!(ptr.as_ptr() as usize, 0x1000_0f00);
+        // SAFETY: We never use the UniqueMmioPointer if it is returned.
+        let ptr = unsafe { get_bar_region::<FakeHal, u32, _>(&mut root, df, &cap(0x0f00, 0x0100)) }
+            .unwrap();
+        assert_eq!(ptr.ptr().addr(), 0x1000_0f00);
 
         let mut high_root = PciRoot::new(FakeCam::with_bar64(df, 0xffff_ffff_ffff_f000, 0x1000));
         assert_eq!(
-            get_bar_region::<FakeHal, u32, _>(&mut high_root, df, &cap(0x0800, 0x0800)),
+            // SAFETY: We never use the UniqueMmioPointer if it is returned.
+            unsafe { get_bar_region::<FakeHal, u32, _>(&mut high_root, df, &cap(0x0800, 0x0800)) },
             Err(VirtioPciError::BarOffsetOutOfRange)
         );
         let high_ptr =
-            get_bar_region::<FakeHal, u32, _>(&mut high_root, df, &cap(0x0f00, 0x00fc)).unwrap();
-        assert_eq!(high_ptr.as_ptr() as u64, 0xffff_ffff_ffff_ff00);
+            // SAFETY: We never use the UniqueMmioPointer if it is returned.
+            unsafe { get_bar_region::<FakeHal, u32, _>(&mut high_root, df, &cap(0x0f00, 0x00fc)) }
+                .unwrap();
+        assert_eq!(high_ptr.ptr() as u64, 0xffff_ffff_ffff_ff00);
     }
 }

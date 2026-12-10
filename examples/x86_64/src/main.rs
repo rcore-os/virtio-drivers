@@ -286,8 +286,9 @@ fn enumerate_pci(mmconfig_base: *mut u8) {
             );
             dump_bar_contents(&mut pci_root, device_function, 4);
 
+            // SAFETY: This is the only place we construct a PciTransport for this device.
             let mut transport =
-                PciTransport::new::<HalImpl, _>(&mut pci_root, device_function).unwrap();
+                unsafe { PciTransport::new::<HalImpl, _>(&mut pci_root, device_function) }.unwrap();
             info!(
                 "Detected virtio PCI device with device type {:?}, features {:#018x}",
                 transport.device_type(),
