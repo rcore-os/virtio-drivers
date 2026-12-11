@@ -418,7 +418,7 @@ mod tests {
             state.interrupt_pending = true;
         }
         assert_eq!(console.ack_interrupt(), Ok(true));
-        assert_eq!(state.lock().unwrap().interrupt_pending, false);
+        assert!(!state.lock().unwrap().interrupt_pending);
 
         // Receive the character. If we don't pop it it is still there to read again.
         assert_eq!(console.recv(false).unwrap(), Some(42));

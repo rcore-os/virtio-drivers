@@ -90,6 +90,9 @@ pub enum PciError {
     /// The device reported an invalid BAR type.
     #[error("Invalid PCI BAR type")]
     InvalidBarType,
+    /// The MMIO region is the wrong size for the CAM.
+    #[error("Invalid MMIO region size for CAM")]
+    InvalidSize,
 }
 
 /// The root complex of a PCI bus.
@@ -367,7 +370,7 @@ pub struct MmioCam<'a> {
     cam: Cam,
 }
 
-impl MmioCam<'_> {
+impl<'a> MmioCam<'a> {
     /// Wraps the PCI root complex with the given MMIO base address.
     ///
     /// Panics if the base address is not aligned to a 4-byte boundary.
@@ -379,17 +382,33 @@ impl MmioCam<'_> {
     /// valid for the lifetime `'a`, which implies that no Rust references may be used to access any
     /// of the memory region at least during that lifetime.
     pub unsafe fn new(mmio_base: *mut u8, cam: Cam) -> Self {
-        assert!(mmio_base as usize & 0x3 == 0);
+        let mmio_base = NonNull::new(mmio_base.cast::<ReadPureWrite<u32>>()).unwrap();
+        assert!(mmio_base.is_aligned());
         Self {
             // SAFETY: The caller promised that `mmio_base` is a valid pointer to an MMIO region of
             // sufficient size and lifetime.
             mmio: unsafe {
                 UniqueMmioPointer::new(NonNull::slice_from_raw_parts(
-                    NonNull::new(mmio_base as *mut ReadPureWrite<u32>).unwrap(),
+                    mmio_base,
                     cam.size() as usize / size_of::<u32>(),
                 ))
             },
             cam,
+        }
+    }
+
+    /// Wraps the PCI root complex with the given MMIO region.
+    ///
+    /// Returns [`PciError::InvalidSize`] if the length of the given `region` doesn't match that
+    /// expected for the given `cam`.
+    pub fn new_from_unique(
+        region: UniqueMmioPointer<'a, [ReadPureWrite<u32>]>,
+        cam: Cam,
+    ) -> Result<Self, PciError> {
+        if region.len() * size_of::<u32>() == cam.size() as usize {
+            Ok(Self { mmio: region, cam })
+        } else {
+            Err(PciError::InvalidSize)
         }
     }
 }
@@ -944,7 +963,7 @@ pub(crate) mod tests {
             assert_eq!(register_offset & 0b11, 0);
             if register_offset == STATUS_COMMAND_OFFSET {
                 self.status_command
-            } else if register_offset >= BAR0_OFFSET && register_offset < 0x28 {
+            } else if (BAR0_OFFSET..0x28).contains(&register_offset) {
                 let bar_index = usize::from((register_offset - BAR0_OFFSET) / 4);
                 self.bar_values[bar_index]
             } else {
@@ -959,14 +978,13 @@ pub(crate) mod tests {
             if register_offset == STATUS_COMMAND_OFFSET {
                 // Ignore write to status, only write to command.
                 self.status_command = (self.status_command & 0xffff_0000) | (data & 0x0000_ffff);
-            } else if register_offset >= BAR0_OFFSET && register_offset < 0x28 {
+            } else if (BAR0_OFFSET..0x28).contains(&register_offset) {
                 let bar_index = usize::from((register_offset - BAR0_OFFSET) / 4);
                 let bar_mask = self.bar_masks[bar_index];
                 self.bar_values[bar_index] =
                     (bar_mask & self.bar_values[bar_index]) | (!bar_mask & data);
             } else {
                 println!("Ignoring write of {:#010x} to {}", data, register_offset);
-                return;
             }
         }
 
