@@ -944,7 +944,7 @@ pub(crate) mod tests {
             assert_eq!(register_offset & 0b11, 0);
             if register_offset == STATUS_COMMAND_OFFSET {
                 self.status_command
-            } else if register_offset >= BAR0_OFFSET && register_offset < 0x28 {
+            } else if (BAR0_OFFSET..0x28).contains(&register_offset) {
                 let bar_index = usize::from((register_offset - BAR0_OFFSET) / 4);
                 self.bar_values[bar_index]
             } else {
@@ -959,14 +959,13 @@ pub(crate) mod tests {
             if register_offset == STATUS_COMMAND_OFFSET {
                 // Ignore write to status, only write to command.
                 self.status_command = (self.status_command & 0xffff_0000) | (data & 0x0000_ffff);
-            } else if register_offset >= BAR0_OFFSET && register_offset < 0x28 {
+            } else if (BAR0_OFFSET..0x28).contains(&register_offset) {
                 let bar_index = usize::from((register_offset - BAR0_OFFSET) / 4);
                 let bar_mask = self.bar_masks[bar_index];
                 self.bar_values[bar_index] =
                     (bar_mask & self.bar_values[bar_index]) | (!bar_mask & data);
             } else {
                 println!("Ignoring write of {:#010x} to {}", data, register_offset);
-                return;
             }
         }
 

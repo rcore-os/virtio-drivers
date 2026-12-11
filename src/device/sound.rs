@@ -1566,14 +1566,14 @@ impl Display for VirtIOSndChmapInfo {
             "direction: {}, channels: {}, positions: [",
             direction, self.channels
         )?;
-        for i in 0..usize::from(self.channels) {
+        for (i, position) in self.positions.iter().take(self.channels.into()).enumerate() {
             if i != 0 {
                 write!(f, ", ")?;
             }
-            if let Some(position) = ChannelPosition::n(self.positions[i]) {
+            if let Some(position) = ChannelPosition::n(*position) {
                 write!(f, "{:?}", position)?;
             } else {
-                write!(f, "{}", self.positions[i])?;
+                write!(f, "{}", position)?;
             }
         }
         write!(f, "]")?;
