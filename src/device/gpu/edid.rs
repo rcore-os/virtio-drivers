@@ -209,11 +209,13 @@ mod tests {
 
     /// Real EDID captured from QEMU virtio-GPU with `-device virtio-gpu,xres=1920,yres=1080`.
     /// QEMU generates this EDID dynamically. The base block (bytes 0-127) contains:
+    ///
     /// - Manufacturer: "RHT" (Red Hat), product code 0x1234
     /// - DTD1 preferred mode: 1920x1080 @ ~75Hz
     /// - 8 Standard Timings: 2048x1152, 1920x1080, 1920x1200, 1600x1200,
     ///   1680x1050, 1440x900, 1280x1024, 1280x960
     /// - CEA extension block (bytes 128-255) with SVDs for additional modes
+    ///
     /// Remaining bytes (256-1023) are zero-padded by the virtio-GPU device.
     fn qemu_edid() -> [u8; 1024] {
         let mut edid = [0u8; 1024];

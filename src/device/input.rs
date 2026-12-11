@@ -417,7 +417,7 @@ mod tests {
 
     fn set_data(config_space: &mut Config, value: &[u8]) {
         config_space.size.0 = value.len().try_into().unwrap();
-        for (i, &byte) in value.into_iter().enumerate() {
+        for (i, &byte) in value.iter().enumerate() {
             config_space.data[i].0 = byte;
         }
     }
