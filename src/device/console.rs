@@ -466,7 +466,7 @@ mod tests {
 
     #[test]
     fn receive_rejects_zero_and_oversized_used_len() {
-        use core::sync::atomic::{AtomicU16, Ordering};
+        use core::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 
         let config_space = Config {
             cols: ReadOnly::new(0),
@@ -517,14 +517,13 @@ mod tests {
                 state.queues[usize::from(QUEUE_RECEIVEQ_PORT_0)].device_area as usize as *mut u8;
             // SAFETY: `device_area` points to a page-aligned `UsedRing<QUEUE_SIZE>` allocated by
             // `FakeHal::dma_alloc`, and no other thread accesses it. In `UsedRing`, `idx` is an
-            // `AtomicU16` at byte offset 2, and `ring[slot].len` is a `u32` at `4 + slot * 8 + 4`.
+            // `AtomicU16` at byte offset 2, and `ring[slot].len` is an `AtomicU32` at
+            // `4 + slot * 8 + 4`.
             unsafe {
-                let used_idx = (*used_addr.add(2).cast::<AtomicU16>()).load(Ordering::Acquire);
+                let used_idx = AtomicU16::from_ptr(used_addr.add(2).cast()).load(Ordering::Acquire);
                 let slot = usize::from(used_idx.wrapping_sub(1)) & (QUEUE_SIZE - 1);
-                used_addr
-                    .add(4 + slot * 8 + 4)
-                    .cast::<u32>()
-                    .write((PAGE_SIZE + 1) as u32);
+                AtomicU32::from_ptr(used_addr.add(4 + slot * 8 + 4).cast())
+                    .store((PAGE_SIZE + 1) as u32, Ordering::Relaxed);
             }
         }
         assert_eq!(console.recv(true), Err(Error::IoError));
