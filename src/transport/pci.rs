@@ -606,7 +606,6 @@ impl From<PciError> for VirtioPciError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hal::fake::FakeHal;
     use bus::tests::FakeCam;
 
     #[test]
@@ -687,32 +686,25 @@ mod tests {
         };
         let mut root = PciRoot::new(FakeCam::with_bar64(df, 0x1000_0000, 0x1000));
         assert_eq!(
-            // SAFETY: We never use the UniqueMmioPointer if it is returned.
-            unsafe {
-                get_bar_region::<FakeHal, u32, _>(&mut root, df, &cap(0x8000_0000, 0x8000_0000))
-            },
+            get_bar_region_physical(&mut root, df, &cap(0x8000_0000, 0x8000_0000)),
             Err(VirtioPciError::BarOffsetOutOfRange)
         );
         assert_eq!(
-            // SAFETY: We never use the UniqueMmioPointer if it is returned.
-            unsafe { get_bar_region::<FakeHal, u32, _>(&mut root, df, &cap(0xffff_fff0, 0x20)) },
+            get_bar_region_physical(&mut root, df, &cap(0xffff_fff0, 0x20)),
             Err(VirtioPciError::BarOffsetOutOfRange)
         );
-        // SAFETY: We never use the UniqueMmioPointer if it is returned.
-        let ptr = unsafe { get_bar_region::<FakeHal, u32, _>(&mut root, df, &cap(0x0f00, 0x0100)) }
-            .unwrap();
-        assert_eq!(ptr.ptr().addr(), 0x1000_0f00);
+        let (pa, length) = get_bar_region_physical(&mut root, df, &cap(0x0f00, 0x0100)).unwrap();
+        assert_eq!(pa, 0x1000_0f00);
+        assert_eq!(length, 0x0100);
 
         let mut high_root = PciRoot::new(FakeCam::with_bar64(df, 0xffff_ffff_ffff_f000, 0x1000));
         assert_eq!(
-            // SAFETY: We never use the UniqueMmioPointer if it is returned.
-            unsafe { get_bar_region::<FakeHal, u32, _>(&mut high_root, df, &cap(0x0800, 0x0800)) },
+            get_bar_region_physical(&mut high_root, df, &cap(0x0800, 0x0800)),
             Err(VirtioPciError::BarOffsetOutOfRange)
         );
-        let high_ptr =
-            // SAFETY: We never use the UniqueMmioPointer if it is returned.
-            unsafe { get_bar_region::<FakeHal, u32, _>(&mut high_root, df, &cap(0x0f00, 0x00fc)) }
-                .unwrap();
-        assert_eq!(high_ptr.ptr() as u64, 0xffff_ffff_ffff_ff00);
+        let (high_pa, length) =
+            get_bar_region_physical(&mut high_root, df, &cap(0x0f00, 0x00fc)).unwrap();
+        assert_eq!(high_pa, 0xffff_ffff_ffff_ff00);
+        assert_eq!(length, 0x00fc);
     }
 }
